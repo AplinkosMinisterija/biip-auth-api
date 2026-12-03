@@ -405,6 +405,133 @@ describe('Security hardening', () => {
       expect(await findMembership(group)).toBeFalsy();
     });
 
+    it.each([true, false])(
+      'company invitation preserves app delegation for an unrelated caller (throwErrors=%s)',
+      async (throwErrors) => {
+        const company = apiHelper.groupHuntersCompany;
+        try {
+          const before = await assign(company.id);
+          const invitation = await request(apiService.server)
+            .post('/api/users/invite')
+            .set(apiHelper.getHeaders(apiHelper.fisherUserToken, apiHelper.appFishing.apiKey))
+            .send({ companyCode: company.companyCode, throwErrors });
+          const after = await assign(company.id);
+          const saved: any = await broker.call('groups.resolve', { id: company.id });
+
+          expect({
+            before: before.status,
+            invitation: invitation.status,
+            invitationType: invitation.body.type,
+            after: after.status,
+            apps: saved.apps,
+            membership: await findMembership(company.id),
+          }).toEqual({
+            before: 403,
+            invitation: 403,
+            invitationType: 'AUTH_UNAUTHORIZED_COMPANY',
+            after: 403,
+            apps: [apiHelper.appHunting.id],
+            membership: undefined,
+          });
+        } finally {
+          const membership = await findMembership(company.id);
+          if (membership) await broker.call('userGroups.remove', { id: membership.id });
+          await broker.call('groups.update', { id: company.id, apps: [apiHelper.appHunting.id] });
+        }
+      },
+    );
+
+    it('company membership without ADMIN authority does not delegate another app', async () => {
+      const company = apiHelper.groupHuntersCompany;
+      const membership: UserGroup = await broker.call('userGroups.create', {
+        user: apiHelper.fisherUser.id,
+        group: company.id,
+        role: UserGroupRole.USER,
+      });
+      try {
+        await request(apiService.server)
+          .post('/api/users/invite')
+          .set(apiHelper.getHeaders(apiHelper.fisherUserToken, apiHelper.appFishing.apiKey))
+          .send({ companyCode: company.companyCode, throwErrors: false })
+          .expect((res: any) => {
+            expect(res.status).toEqual(403);
+            expect(res.body.type).toEqual('AUTH_UNAUTHORIZED_COMPANY');
+          });
+        const saved: any = await broker.call('groups.resolve', { id: company.id });
+        expect(saved.apps).toEqual([apiHelper.appHunting.id]);
+      } finally {
+        await broker.call('userGroups.remove', { id: membership.id });
+        await broker.call('groups.update', { id: company.id, apps: [apiHelper.appHunting.id] });
+      }
+    });
+
+    it.each([true, false])(
+      'an existing app link retains invitation behavior for a company member (throwErrors=%s)',
+      async (throwErrors) => {
+        const company = apiHelper.groupFishersCompany;
+        const invitation = await request(apiService.server)
+          .post('/api/users/invite')
+          .set(apiHelper.getHeaders(apiHelper.fisherUserToken, apiHelper.appFishing.apiKey))
+          .send({ companyCode: company.companyCode, throwErrors })
+          .expect(throwErrors ? 422 : 200);
+        if (throwErrors) expect(invitation.body.type).toEqual('AUTH_COMPANY_EXISTS');
+        const saved: any = await broker.call('groups.resolve', { id: company.id });
+        expect(saved.apps).toEqual([apiHelper.appFishing.id]);
+      },
+    );
+
+    it.each([
+      { token: 'adminToken', companyCode: '265604616', groupAdmin: false },
+      { token: 'superAdminToken', companyCode: '446963851', groupAdmin: false },
+      { token: 'fisherUserToken', companyCode: '854103766', groupAdmin: true },
+    ] as const)(
+      '$token can register an app with existing company authority',
+      async ({ token, companyCode, groupAdmin }) => {
+        const company: any = await broker.call('groups.create', {
+          name: 'Delegated test company',
+          companyCode,
+          apps: [apiHelper.appHunting.id],
+        });
+        const app = groupAdmin ? apiHelper.appFishing : apiHelper.appAdmin;
+        if (groupAdmin) {
+          await broker.call('userGroups.create', {
+            user: apiHelper.fisherUser.id,
+            group: company.id,
+            role: UserGroupRole.ADMIN,
+          });
+        }
+
+        await request(apiService.server)
+          .post('/api/users/invite')
+          .set(apiHelper.getHeaders(apiHelper[token], app.apiKey))
+          .send({ companyCode })
+          .expect(200);
+        const saved: any = await broker.call('groups.resolve', { id: company.id });
+        expect(saved.apps).toEqual(expect.arrayContaining([apiHelper.appHunting.id, app.id]));
+        await assign(company.id, apiHelper[token], app.apiKey).expect(200);
+      },
+    );
+
+    it('a user cannot register a group app through group update', async () => {
+      await request(apiService.server)
+        .patch(`/api/groups/${apiHelper.groupHuntersCompany.id}`)
+        .set(apiHelper.getHeaders(apiHelper.fisherUserToken, apiHelper.appFishing.apiKey))
+        .send({ apps: [apiHelper.appFishing.id], appsIds: [apiHelper.appFishing.id] })
+        .expect(401);
+      const company: any = await broker.call('groups.resolve', {
+        id: apiHelper.groupHuntersCompany.id,
+      });
+      expect(company.apps).toEqual([apiHelper.appHunting.id]);
+    });
+
+    it('the group app registration helper has no HTTP action-name mapping', async () => {
+      await request(apiService.server)
+        .post('/api/groups/toggleApp')
+        .set(apiHelper.getHeaders(apiHelper.fisherUserToken, apiHelper.appFishing.apiKey))
+        .send({ id: apiHelper.groupHuntersCompany.id, appId: apiHelper.appFishing.id })
+        .expect(404);
+    });
+
     it('an inherited app link does not authorize an app caller to assign membership', async () => {
       const group = apiHelper.groupAdminInner.id;
       expect(await broker.call('inheritedGroupApps.getAppsByGroup', { group })).toContain(
@@ -455,12 +582,36 @@ describe('Security hardening', () => {
       },
     );
 
-    it('eVartai login still joins the company and an inherited default group', async () => {
-      const company = apiHelper.groupFishersCompany;
+    it('eVartai default group selection preserves a foreign company app list', async () => {
+      const company = apiHelper.groupHuntersCompany;
+      const user = apiHelper.fisherEvartai.id;
+      apiHelper.interceptFetch({
+        personalCode: apiHelper.fisherEvartai.personalCode,
+        firstName: 'Test',
+        lastName: 'Member',
+      });
+      try {
+        await request(apiService.server)
+          .post('/auth/evartai/login')
+          .set(apiHelper.getHeaders(null, apiHelper.appFishing.apiKey))
+          .send({ ticket: 'mock-ticket', defaultGroupId: company.id })
+          .expect(200);
+      } finally {
+        jest.restoreAllMocks();
+      }
+      const saved: any = await broker.call('groups.resolve', { id: company.id });
+      expect(saved.apps).toEqual([apiHelper.appHunting.id]);
+      expect(await findMembership(company.id, user)).toBeFalsy();
+    });
+
+    it('eVartai login registers its company app and joins an inherited default group', async () => {
+      const company = apiHelper.groupHuntersCompany;
       const defaultGroupId = apiHelper.groupAdminInner.id;
       const user = apiHelper.fisherEvartai.id;
       expect(await findMembership(company.id, user)).toBeFalsy();
       expect(await findMembership(defaultGroupId, user)).toBeFalsy();
+      const before: any = await broker.call('groups.resolve', { id: company.id });
+      expect(before.apps).toEqual([apiHelper.appHunting.id]);
 
       apiHelper.interceptFetch({
         personalCode: apiHelper.fisherEvartai.personalCode,
@@ -480,6 +631,10 @@ describe('Security hardening', () => {
       }
 
       expect(await findMembership(company.id, user)).toMatchObject({ role: UserGroupRole.ADMIN });
+      const saved: any = await broker.call('groups.resolve', { id: company.id });
+      expect(saved.apps).toEqual(
+        expect.arrayContaining([apiHelper.appHunting.id, apiHelper.appFishing.id]),
+      );
       expect(await findMembership(defaultGroupId, user)).toMatchObject({
         role: UserGroupRole.USER,
       });
@@ -489,6 +644,7 @@ describe('Security hardening', () => {
       const user = apiHelper.adminInner.id;
       const group = apiHelper.groupAdminInner2.id;
       expect(await findMembership(group, user)).toBeFalsy();
+      const before: any = await broker.call('groups.resolve', { id: group });
 
       await request(apiService.server)
         .patch(`/api/users/${user}`)
@@ -497,6 +653,8 @@ describe('Security hardening', () => {
         .expect(200);
 
       expect(await findMembership(group, user)).toMatchObject({ role: UserGroupRole.USER });
+      const saved: any = await broker.call('groups.resolve', { id: group });
+      expect(saved.apps).toEqual(before.apps);
     });
 
     it('the same caller without an app key (browser) is still refused', () => {
