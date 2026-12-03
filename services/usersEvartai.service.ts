@@ -22,7 +22,7 @@ import { App } from './apps.service';
 import { Group } from './groups.service';
 import { UserGroup, UserGroupRole } from './userGroups.service';
 
-import { User } from './users.service';
+import { User, UserType } from './users.service';
 
 interface UserEvartaiHelper {
   firstName?: string;
@@ -247,14 +247,9 @@ export default class UsersEvartaiService extends moleculer.Service {
     }
   }
 
-  // NOTE: this action is intentionally USER-callable. It is the entry point
-  // for fisher / hunter / forester self-service "invite my company" flows
-  // (see `users.invite.spec.ts` "Acting as fisher"). Per-company permission
-  // is enforced one layer down: the `companyCode` path goes through
-  // `groups.create` -> `validateIfCanBeCreated`, which checks parent
-  // ownership. The `personalCode + companyId` path still has a known gap
-  // (caller is not verified against `companyId`) — tracked as a separate
-  // follow-up so it can carry its own tests, not bolted onto this PR.
+  // Self-service company creation remains USER-callable. Registering another
+  // app for an existing company requires global or group ADMIN authority.
+  // Person invitations apply the company's membership visibility below.
   @Action({
     rest: {
       method: 'POST',
@@ -462,10 +457,32 @@ export default class UsersEvartaiService extends moleculer.Service {
       );
 
       if (groupExists) {
-        const alreadyHadApp = await ctx.call('groups.toggleApp', {
-          id: groupExists.id,
-          appId: app.id,
-        });
+        let alreadyHadApp = groupExists.apps?.some((id) => Number(id) === Number(app.id));
+        const caller = meta.user;
+        const isGlobalAdmin =
+          caller?.type === UserType.ADMIN || caller?.type === UserType.SUPER_ADMIN;
+
+        if (!alreadyHadApp) {
+          if (!isGlobalAdmin) {
+            const groupAdmin: UserGroup | undefined = caller?.id
+              ? await ctx.call('userGroups.findOne', {
+                  query: { user: caller.id, group: groupExists.id, role: UserGroupRole.ADMIN },
+                })
+              : undefined;
+            if (!groupAdmin) {
+              throw new moleculer.Errors.MoleculerClientError(
+                'Not authorized to register an app for this company.',
+                403,
+                'AUTH_UNAUTHORIZED_COMPANY',
+              );
+            }
+          }
+
+          alreadyHadApp = await ctx.call('groups.toggleApp', {
+            id: groupExists.id,
+            appId: app.id,
+          });
+        }
 
         if (alreadyHadApp && throwErrors) {
           throw new moleculer.Errors.ValidationError(
