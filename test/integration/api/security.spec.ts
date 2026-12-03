@@ -2,6 +2,7 @@
 import { ServiceBroker } from 'moleculer';
 import { ApiHelper, serviceBrokerConfig } from '../../helpers/api';
 import { expect, describe, beforeAll, afterAll, it, jest } from '@jest/globals';
+import { UserGroup, UserGroupRole } from '../../../services/userGroups.service';
 
 const request = require('supertest');
 
@@ -332,38 +333,141 @@ describe('Security hardening', () => {
     });
   });
 
-  // `assign` has in-process login/invite callers (company auto-join,
-  // defaultGroupId, assignNewGroupsToUser) whose subject is not yet a
-  // group-admin, so it cannot move authorization into its body like `unassign`.
-  // Instead it is typed APP: a trusted service holding a valid app key may call
-  // it (the tenant apps' assignToGroup, acting user = UserType.USER); a browser,
-  // which never holds an app key, still cannot. Internal broker calls bypass the
-  // gateway and are unaffected.
-  describe('userGroups.assign is service-callable with a valid app key (APP type)', () => {
-    const assign = (userId: number, groupId: number, token: string, apiKey?: string | boolean) =>
+  describe('group membership assignment', () => {
+    const assign = (
+      groupId: number,
+      token = apiHelper.fisherUserToken,
+      apiKey: string | false = apiHelper.appFishing.apiKey,
+    ) =>
       request(apiService.server)
-        .post(`/api/users/${userId}/groups/${groupId}/assign`)
+        .post(`/api/users/${apiHelper.hunter.id}/groups/${groupId}/assign`)
         .set(apiHelper.getHeaders(token, apiKey))
-        .send({ role: 'USER' });
+        .send({ role: UserGroupRole.ADMIN });
 
-    it('a UserType.USER caller with a valid app key can assign (service-to-service)', () => {
-      return assign(
-        apiHelper.fisherUser.id,
-        apiHelper.groupFishersCompany.id,
-        apiHelper.fisherUserToken,
-        apiHelper.appFishing.apiKey,
-      ).expect(200);
+    const findMembership = (
+      group: number,
+      user = apiHelper.hunter.id,
+    ): Promise<UserGroup | undefined> =>
+      broker.call('userGroups.findOne', { query: { user, group } });
+
+    const expectForbiddenGroup = (res: any) => {
+      expect(res.status).toEqual(403);
+      expect(res.body.type).toEqual('AUTH_UNAUTHORIZED_GROUP');
+    };
+
+    it('an app caller can assign a member to a directly linked group', async () => {
+      const group = apiHelper.groupFishersCompany.id;
+      expect(await findMembership(group)).toBeFalsy();
+
+      await assign(group).expect(200);
+
+      expect(await findMembership(group)).toMatchObject({ role: UserGroupRole.ADMIN });
+    });
+
+    it('an app caller cannot create membership in a foreign group', async () => {
+      const group = apiHelper.groupHuntersCompany.id;
+
+      await assign(group).expect(expectForbiddenGroup);
+
+      expect(await findMembership(group)).toBeFalsy();
+    });
+
+    it('an inherited app link does not authorize an app caller to assign membership', async () => {
+      const group = apiHelper.groupAdminInner.id;
+      expect(await broker.call('inheritedGroupApps.getAppsByGroup', { group })).toContain(
+        apiHelper.appFishing.id,
+      );
+
+      await assign(group).expect(expectForbiddenGroup);
+
+      expect(await findMembership(group)).toBeFalsy();
+    });
+
+    it('a permission row for the app does not authorize a membership update', async () => {
+      const group = apiHelper.groupHunters.id;
+      await broker.call('permissions.create', { group, app: apiHelper.appFishing.id });
+      await broker.call('userGroups.create', {
+        group,
+        user: apiHelper.hunter.id,
+        role: UserGroupRole.USER,
+      });
+
+      await assign(group).expect(expectForbiddenGroup);
+
+      expect(await findMembership(group)).toMatchObject({ role: UserGroupRole.USER });
+    });
+
+    it.each(['adminToken', 'superAdminToken'] as const)(
+      '%s retains assignment to a group outside the calling app',
+      async (token) => {
+        const group = apiHelper.groupHunters.id;
+        await assign(group, apiHelper[token], apiHelper.appAdmin.apiKey).expect(200);
+
+        expect(await findMembership(group)).toMatchObject({ role: UserGroupRole.ADMIN });
+      },
+    );
+
+    it.each(['fisherUserToken', 'adminToken', 'superAdminToken'] as const)(
+      '%s receives 404 for a missing group',
+      async (token) => {
+        const group = 2147483647;
+        const app = token === 'fisherUserToken' ? apiHelper.appFishing : apiHelper.appAdmin;
+
+        await assign(group, apiHelper[token], app.apiKey).expect((res: any) => {
+          expect(res.status).toEqual(404);
+          expect(res.body.type).toEqual('NOT_FOUND');
+        });
+
+        expect(await findMembership(group)).toBeFalsy();
+      },
+    );
+
+    it('eVartai login still joins the company and an inherited default group', async () => {
+      const company = apiHelper.groupFishersCompany;
+      const defaultGroupId = apiHelper.groupAdminInner.id;
+      const user = apiHelper.fisherEvartai.id;
+      expect(await findMembership(company.id, user)).toBeFalsy();
+      expect(await findMembership(defaultGroupId, user)).toBeFalsy();
+
+      apiHelper.interceptFetch({
+        personalCode: apiHelper.fisherEvartai.personalCode,
+        companyCode: company.companyCode,
+        companyName: company.name,
+        firstName: 'Test',
+        lastName: 'Member',
+      });
+      try {
+        await request(apiService.server)
+          .post('/auth/evartai/login')
+          .set(apiHelper.getHeaders(null, apiHelper.appFishing.apiKey))
+          .send({ ticket: 'mock-ticket', defaultGroupId })
+          .expect(200);
+      } finally {
+        jest.restoreAllMocks();
+      }
+
+      expect(await findMembership(company.id, user)).toMatchObject({ role: UserGroupRole.ADMIN });
+      expect(await findMembership(defaultGroupId, user)).toMatchObject({
+        role: UserGroupRole.USER,
+      });
+    });
+
+    it('the user update flow can still assign an inherited group', async () => {
+      const user = apiHelper.adminInner.id;
+      const group = apiHelper.groupAdminInner2.id;
+      expect(await findMembership(group, user)).toBeFalsy();
+
+      await request(apiService.server)
+        .patch(`/api/users/${user}`)
+        .set(apiHelper.getHeaders(apiHelper.adminToken))
+        .send({ groups: [{ id: group, role: UserGroupRole.USER }], unassignExistingGroups: false })
+        .expect(200);
+
+      expect(await findMembership(group, user)).toMatchObject({ role: UserGroupRole.USER });
     });
 
     it('the same caller without an app key (browser) is still refused', () => {
-      return assign(
-        apiHelper.fisherUser.id,
-        apiHelper.groupFishersCompany.id,
-        apiHelper.fisherUserToken,
-        false,
-      ).expect((res: any) => {
-        expect([401, 403]).toContain(res.status);
-      });
+      return assign(apiHelper.groupFishersCompany.id, apiHelper.fisherUserToken, false).expect(401);
     });
   });
   // Raw database-mixin actions reached by name under mappingPolicy:'all'. Before the gateway
@@ -417,6 +521,14 @@ describe('Security hardening', () => {
         query: { user: apiHelper.fisher.id, group: apiHelper.groupAdmin.id },
       });
       expect(membership).toBeFalsy();
+    });
+
+    it('the broker-only userGroups.assign action is not served by name', async () => {
+      const user = apiHelper.fisher.id;
+      const group = apiHelper.groupHuntersCompany.id;
+      await post('/api/userGroups/assign', { user, group }).expect(expectRouteNotFound);
+
+      expect(await broker.call('userGroups.findOne', { query: { user, group } })).toBeFalsy();
     });
 
     it.each([
