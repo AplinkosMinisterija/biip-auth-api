@@ -112,6 +112,18 @@ describe('Test permissions for users', () => {
         });
     });
 
+    it.each(['2', '4'])('Filters users by nested municipality query %s', (municipality) => {
+      return request(apiService.server)
+        .get(endpointUsersByAccess)
+        .set(apiHelper.getHeaders('', apiHelper.appFishing.apiKey))
+        .query({ access: groupAdminPermissionAccesses[1], 'data[municipality]': municipality })
+        .expect(200)
+        .expect((res: any) => {
+          const ids = municipality === '2' ? [apiHelper.admin.id, apiHelper.adminInner.id] : [];
+          testListCountsAndIds(res, ids);
+        });
+    });
+
     it('Get users by access skips a group member who does not hold the app', () => {
       // `groupAdmin` carries permissions for several apps while `user_groups`
       // stores ONE role per group, so expanding it by role alone hands the
