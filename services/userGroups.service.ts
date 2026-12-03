@@ -13,7 +13,7 @@ import {
   EndpointType,
   throwNotFoundError,
 } from '../types';
-import { User } from './users.service';
+import { User, UserType } from './users.service';
 import { Group } from './groups.service';
 import { Permission } from './permissions.service';
 
@@ -30,6 +30,23 @@ export interface UserGroup extends BaseModelInterface {
   groupWithParents?: Group;
   permissions?: Permission[];
 }
+
+interface AssignParams {
+  user: number;
+  group: number;
+  role: UserGroupRole;
+}
+
+const ASSIGN_PARAMS = {
+  user: { type: 'number', convert: true },
+  group: { type: 'number', convert: true },
+  role: {
+    type: 'string',
+    optional: true,
+    enum: Object.values(UserGroupRole),
+    default: UserGroupRole.USER,
+  },
+};
 
 @Service({
   name: 'userGroups',
@@ -283,34 +300,41 @@ export default class UserGroupsService extends moleculer.Service {
       path: '/assign',
       basePath: '/users/:user/groups/:group',
     },
-    // Unlike `unassign` (which authorizes by group-admin membership in its body),
-    // `assign` keeps a type gate widened with APP. It HAS in-process broker callers
-    // — usersEvartai company auto-join / defaultGroupId on login, and
-    // users.assignNewGroupsToUser — where the subject is not yet a group-admin, so
-    // a body ownership check would 401 legitimate logins. Internal broker calls
-    // bypass the gateway (and thus this gate) entirely; APP only widens the HTTP
-    // path so the tenant apps' service-to-service assignToGroup (valid app key,
-    // acting user is UserType.USER) is allowed while a browser (no app key) is not.
-    // The calling app authorizes the membership change on its side before calling.
     types: [EndpointType.ADMIN, EndpointType.SUPER_ADMIN, EndpointType.APP],
-    params: {
-      user: {
-        type: 'number',
-        convert: true,
-      },
-      group: {
-        type: 'number',
-        convert: true,
-      },
-      role: {
-        type: 'string',
-        optional: true,
-        enum: Object.values(UserGroupRole),
-        default: UserGroupRole.USER,
-      },
-    },
+    params: ASSIGN_PARAMS,
   })
-  async assign(ctx: Context<{ user: number; group: number; role: UserGroupRole }>) {
+  async assignFromApi(ctx: Context<AssignParams, AppAuthMeta & UserAuthMeta>) {
+    const { group } = ctx.params;
+    const { app, user } = ctx.meta;
+    // The unpopulated apps field is the group's direct app list. Inherited
+    // app access and permission rows can grant access without delegation.
+    const targetGroup: { apps?: Array<number | string> } = await ctx.call('groups.resolve', {
+      id: group,
+      fields: ['id', 'apps'],
+    });
+
+    if (!targetGroup) {
+      throwNotFoundError('Group not found');
+    }
+
+    const isAdmin = user.type === UserType.ADMIN || user.type === UserType.SUPER_ADMIN;
+    if (!isAdmin && !targetGroup.apps?.some((id) => Number(id) === app.id)) {
+      throw new moleculer.Errors.MoleculerClientError(
+        `App is not authorized to modify membership of group '${group}'.`,
+        403,
+        'AUTH_UNAUTHORIZED_GROUP',
+      );
+    }
+
+    return ctx.call('userGroups.assign', ctx.params);
+  }
+
+  @Action({
+    // Login and users.assignNewGroupsToUser call this action with their own policies.
+    visibility: 'public',
+    params: ASSIGN_PARAMS,
+  })
+  async assign(ctx: Context<AssignParams>) {
     const { user, group, role } = ctx.params;
 
     const userGroup: UserGroup = await ctx.call('userGroups.findOne', {
