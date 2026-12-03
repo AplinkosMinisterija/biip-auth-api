@@ -223,12 +223,23 @@ export default class PermissionsService extends moleculer.Service {
         convert: true,
         optional: true,
       },
+      data: {
+        type: 'object',
+        optional: true,
+        props: {
+          municipality: { type: 'number', convert: true, optional: true },
+        },
+      },
     },
   })
   async findUsersByAccess(
-    ctx: Context<{ access: string; municipality: number }, AppAuthMeta>,
+    ctx: Context<
+      { access: string; municipality?: number; data?: { municipality?: number } },
+      AppAuthMeta
+    >,
   ) {
-    const { access, municipality } = ctx.params;
+    const { access, municipality: topLevelMunicipality, data } = ctx.params;
+    const municipality = topLevelMunicipality ?? data?.municipality;
     const app = ctx.meta.app;
 
     const query: GenericObject = {
@@ -312,7 +323,7 @@ export default class PermissionsService extends moleculer.Service {
     );
 
     if (municipality) {
-      users = users.filter((u) => u.municipalities.includes(Number(municipality)) || false);
+      users = users.filter((u) => u.municipalities.includes(municipality));
     }
 
     return {
